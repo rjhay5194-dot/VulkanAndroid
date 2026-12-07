@@ -17,9 +17,12 @@ jobs:
         with:
           gradle-version: 9.2.1
 
+      - name: Install shader compiler
+        run: sudo apt-get update && sudo apt-get install -y glslang-tools
+
       - name: Generate the mod project
         run: |
-          mkdir -p mobilevk/src/main/java/dev/mobilevk mobilevk/src/main/resources
+          mkdir -p mobilevk/src/main/java/dev/mobilevk mobilevk/src/main/resources/shaders mobilevk/shaders
           cd mobilevk
 
           cat > settings.gradle <<'EOF'
@@ -38,7 +41,7 @@ jobs:
               id 'fabric-loom' version '1.14-SNAPSHOT'
           }
 
-          version = '0.0.1'
+          version = '0.0.2'
           group = 'dev.mobilevk'
           base { archivesName = 'mobilevk' }
 
@@ -64,12 +67,12 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "mobilevk",
-            "version": "0.0.1",
+            "version": "0.0.2",
             "name": "MobileVk",
-            "description": "Android-focused Vulkan renderer. Stage 1: device probe.",
+            "description": "Android-focused Vulkan renderer. Stage 2: triangle and surface rotation test.",
             "environment": "client",
             "entrypoints": {
-              "client": ["dev.mobilevk.MobileVkMod"]
+              "preLaunch": ["dev.mobilevk.MobileVkPreLaunch"]
             },
             "depends": {
               "fabricloader": ">=0.16.0",
@@ -79,88 +82,175 @@ jobs:
           }
           EOF
 
-          cat > src/main/java/dev/mobilevk/MobileVkMod.java <<'EOF'
+          cat > shaders/tri.vert <<'EOF'
+          #version 450
+          layout(location = 0) out vec3 vColor;
+          void main() {
+              vec2 pos[3] = vec2[](vec2(0.0, -0.6), vec2(0.6, 0.6), vec2(-0.6, 0.6));
+              vec3 col[3] = vec3[](vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0));
+              gl_Position = vec4(pos[gl_VertexIndex], 0.0, 1.0);
+              vColor = col[gl_VertexIndex];
+          }
+          EOF
+
+          cat > shaders/tri.frag <<'EOF'
+          #version 450
+          layout(location = 0) in vec3 vColor;
+          layout(location = 0) out vec4 outColor;
+          void main() {
+              outColor = vec4(vColor, 1.0);
+          }
+          EOF
+
+          cat > src/main/java/dev/mobilevk/MobileVkPreLaunch.java <<'EOF'
           package dev.mobilevk;
 
-          import net.fabricmc.api.ClientModInitializer;
           import net.fabricmc.loader.api.FabricLoader;
+          import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
           import org.lwjgl.PointerBuffer;
+          import org.lwjgl.glfw.GLFW;
+          import org.lwjgl.glfw.GLFWVulkan;
           import org.lwjgl.system.Configuration;
           import org.lwjgl.system.MemoryStack;
+          import org.lwjgl.system.MemoryUtil;
           import org.lwjgl.vulkan.VkApplicationInfo;
-          import org.lwjgl.vulkan.VkExtensionProperties;
+          import org.lwjgl.vulkan.VkAttachmentDescription;
+          import org.lwjgl.vulkan.VkAttachmentReference;
+          import org.lwjgl.vulkan.VkClearValue;
+          import org.lwjgl.vulkan.VkCommandBuffer;
+          import org.lwjgl.vulkan.VkCommandBufferAllocateInfo;
+          import org.lwjgl.vulkan.VkCommandBufferBeginInfo;
+          import org.lwjgl.vulkan.VkCommandPoolCreateInfo;
+          import org.lwjgl.vulkan.VkDevice;
+          import org.lwjgl.vulkan.VkDeviceCreateInfo;
+          import org.lwjgl.vulkan.VkDeviceQueueCreateInfo;
+          import org.lwjgl.vulkan.VkFenceCreateInfo;
+          import org.lwjgl.vulkan.VkFramebufferCreateInfo;
+          import org.lwjgl.vulkan.VkGraphicsPipelineCreateInfo;
+          import org.lwjgl.vulkan.VkImageViewCreateInfo;
           import org.lwjgl.vulkan.VkInstance;
           import org.lwjgl.vulkan.VkInstanceCreateInfo;
-          import org.lwjgl.vulkan.VkMemoryHeap;
-          import org.lwjgl.vulkan.VkMemoryType;
           import org.lwjgl.vulkan.VkPhysicalDevice;
-          import org.lwjgl.vulkan.VkPhysicalDeviceFeatures;
-          import org.lwjgl.vulkan.VkPhysicalDeviceLimits;
-          import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
           import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
+          import org.lwjgl.vulkan.VkPipelineColorBlendAttachmentState;
+          import org.lwjgl.vulkan.VkPipelineColorBlendStateCreateInfo;
+          import org.lwjgl.vulkan.VkPipelineDynamicStateCreateInfo;
+          import org.lwjgl.vulkan.VkPipelineInputAssemblyStateCreateInfo;
+          import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
+          import org.lwjgl.vulkan.VkPipelineMultisampleStateCreateInfo;
+          import org.lwjgl.vulkan.VkPipelineRasterizationStateCreateInfo;
+          import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
+          import org.lwjgl.vulkan.VkPipelineVertexInputStateCreateInfo;
+          import org.lwjgl.vulkan.VkPipelineViewportStateCreateInfo;
+          import org.lwjgl.vulkan.VkPresentInfoKHR;
+          import org.lwjgl.vulkan.VkQueue;
           import org.lwjgl.vulkan.VkQueueFamilyProperties;
-          import org.slf4j.Logger;
-          import org.slf4j.LoggerFactory;
+          import org.lwjgl.vulkan.VkRect2D;
+          import org.lwjgl.vulkan.VkRenderPassBeginInfo;
+          import org.lwjgl.vulkan.VkRenderPassCreateInfo;
+          import org.lwjgl.vulkan.VkSemaphoreCreateInfo;
+          import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
+          import org.lwjgl.vulkan.VkSubmitInfo;
+          import org.lwjgl.vulkan.VkSubpassDependency;
+          import org.lwjgl.vulkan.VkSubpassDescription;
+          import org.lwjgl.vulkan.VkSurfaceCapabilitiesKHR;
+          import org.lwjgl.vulkan.VkSurfaceFormatKHR;
+          import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR;
+          import org.lwjgl.vulkan.VkViewport;
 
+          import java.io.InputStream;
           import java.io.PrintWriter;
           import java.io.StringWriter;
           import java.nio.ByteBuffer;
           import java.nio.IntBuffer;
+          import java.nio.LongBuffer;
           import java.nio.file.Files;
           import java.nio.file.Path;
-          import java.util.Set;
-          import java.util.TreeSet;
+          import java.nio.file.StandardOpenOption;
 
+          import static org.lwjgl.system.MemoryStack.stackPush;
+          import static org.lwjgl.vulkan.KHRSurface.*;
+          import static org.lwjgl.vulkan.KHRSwapchain.*;
           import static org.lwjgl.vulkan.VK10.*;
 
           /**
-           * MobileVk stage 1: a read-only probe. It creates a Vulkan instance (no window, no surface),
-           * asks the GPU what it supports, and writes a report to mobilevk-probe.txt in the game folder.
+           * MobileVk stage 2. Runs before Minecraft starts. Opens its own small Vulkan window, draws a
+           * triangle for a few seconds in two swapchain modes, and writes mobilevk-triangle.txt.
+           * Pass A uses preTransform IDENTITY (dark blue background), pass B uses the surface's
+           * currentTransform (dark green background). Red is the TOP corner of the triangle.
+           * Create an empty file named mobilevk-skip.txt in the game folder to disable the test.
            */
-          public class MobileVkMod implements ClientModInitializer {
-              private static final Logger LOG = LoggerFactory.getLogger("MobileVk");
-              private final StringBuilder out = new StringBuilder();
+          public class MobileVkPreLaunch implements PreLaunchEntrypoint {
+              private Path report;
+
+              private long window;
+              private VkInstance instance;
+              private long surface;
+              private VkPhysicalDevice physical;
+              private VkDevice device;
+              private VkQueue queue;
+              private int queueFamily = -1;
+              private int format;
+              private int colorSpace;
+              private long renderPass;
+              private long pipelineLayout;
+              private long pipeline;
+              private long vert;
+              private long frag;
+              private long cmdPool;
+              private VkCommandBuffer cmd;
 
               @Override
-              public void onInitializeClient() {
+              public void onPreLaunch() {
+                  Path dir = FabricLoader.getInstance().getGameDir();
+                  report = dir.resolve("mobilevk-triangle.txt");
                   try {
-                      probe();
+                      Files.deleteIfExists(report);
+                  } catch (Throwable ignored) {
+                  }
+                  if (Files.exists(dir.resolve("mobilevk-skip.txt"))) {
+                      line("mobilevk-skip.txt found, test disabled");
+                      return;
+                  }
+                  try {
+                      run();
                   } catch (Throwable t) {
-                      line("PROBE FAILED: " + t);
+                      line("TEST FAILED: " + t);
                       StringWriter sw = new StringWriter();
                       t.printStackTrace(new PrintWriter(sw));
                       line(sw.toString());
-                  }
-                  try {
-                      Path file = FabricLoader.getInstance().getGameDir().resolve("mobilevk-probe.txt");
-                      Files.writeString(file, out.toString());
-                      LOG.info("Report written to {}", file);
-                  } catch (Throwable t) {
-                      LOG.error("Could not write report", t);
+                  } finally {
+                      cleanup();
                   }
               }
 
               private void line(String s) {
-                  out.append(s).append('\n');
-                  LOG.info(s);
+                  try {
+                      Files.writeString(report, s + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                  } catch (Throwable ignored) {
+                  }
               }
 
               private static void check(int result, String what) {
                   if (result != VK_SUCCESS) {
-                      throw new IllegalStateException(what + " failed with VkResult " + result);
+                      throw new IllegalStateException(what + " failed, VkResult " + result);
                   }
               }
 
-              private static String version(int v) {
-                  return (v >>> 22) + "." + ((v >>> 12) & 0x3FF) + "." + (v & 0xFFF);
+              private static String transformName(int t) {
+                  switch (t) {
+                      case VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR: return "IDENTITY";
+                      case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR: return "ROTATE_90";
+                      case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: return "ROTATE_180";
+                      case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: return "ROTATE_270";
+                      default: return "OTHER(" + t + ")";
+                  }
               }
 
-              private void configureLibrary() {
-                  String preset = Configuration.VULKAN_LIBRARY_NAME.get();
-                  line("Vulkan library preset by launcher: " + preset);
-                  if (preset == null) {
-                      String[] candidates = {"/system/lib64/libvulkan.so", "/system/lib/libvulkan.so"};
-                      for (String c : candidates) {
+              private void run() throws Exception {
+                  line("=== MobileVk stage 2: triangle + surface test ===");
+                  if (Configuration.VULKAN_LIBRARY_NAME.get() == null) {
+                      for (String c : new String[]{"/system/lib64/libvulkan.so", "/system/lib/libvulkan.so"}) {
                           if (Files.exists(Path.of(c))) {
                               Configuration.VULKAN_LIBRARY_NAME.set(c);
                               line("Using Android system Vulkan loader: " + c);
@@ -168,34 +258,76 @@ jobs:
                           }
                       }
                   }
+
+                  GLFW.glfwSetErrorCallback((int code, long desc) ->
+                          line("GLFW error 0x" + Integer.toHexString(code) + ": " + (desc == 0L ? "?" : MemoryUtil.memUTF8(desc))));
+                  if (!GLFW.glfwInit()) {
+                      throw new IllegalStateException("glfwInit failed");
+                  }
+                  try {
+                      line("glfwVulkanSupported=" + GLFWVulkan.glfwVulkanSupported());
+                  } catch (Throwable t) {
+                      line("glfwVulkanSupported threw: " + t);
+                  }
+
+                  GLFW.glfwDefaultWindowHints();
+                  GLFW.glfwWindowHint(GLFW.GLFW_CLIENT_API, GLFW.GLFW_NO_API);
+                  window = GLFW.glfwCreateWindow(854, 480, "MobileVk", 0L, 0L);
+                  if (window == 0L) {
+                      throw new IllegalStateException("glfwCreateWindow returned 0 (no Vulkan-capable window)");
+                  }
+                  line("window created");
+
+                  createInstance();
+                  createSurface();
+                  pickDevice();
+                  createDevice();
+                  createStaticObjects();
+
+                  try (MemoryStack stack = stackPush()) {
+                      VkSurfaceCapabilitiesKHR caps = VkSurfaceCapabilitiesKHR.calloc(stack);
+                      check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, caps), "surface caps");
+                      int supported = caps.supportedTransforms();
+                      int current = caps.currentTransform();
+                      line("surface currentTransform=" + transformName(current)
+                              + " supportedTransforms=0x" + Integer.toHexString(supported)
+                              + " currentExtent=" + caps.currentExtent().width() + "x" + caps.currentExtent().height()
+                              + " minImages=" + caps.minImageCount() + " maxImages=" + caps.maxImageCount());
+
+                      if ((supported & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0) {
+                          runPass("A: preTransform=IDENTITY (dark blue)", VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, 0.05f, 0.10f, 0.35f, 4.0);
+                      } else {
+                          line("Pass A skipped: IDENTITY not supported");
+                      }
+                      if (current != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+                          runPass("B: preTransform=currentTransform " + transformName(current) + " (dark green)", current, 0.05f, 0.35f, 0.10f, 4.0);
+                      } else {
+                          line("Pass B skipped: currentTransform is already IDENTITY");
+                      }
+                  }
+                  line("=== test done ===");
               }
 
-              private void probe() {
-                  line("=== MobileVk probe ===");
-                  line("os=" + System.getProperty("os.name") + " arch=" + System.getProperty("os.arch")
-                          + " java=" + System.getProperty("java.version"));
-                  configureLibrary();
-
-                  try (MemoryStack stack = MemoryStack.stackPush()) {
-                      IntBuffer pCount = stack.mallocInt(1);
-
-                      // Instance extensions
-                      check(vkEnumerateInstanceExtensionProperties((ByteBuffer) null, pCount, null), "instance extensions (count)");
-                      Set<String> instExt = new TreeSet<>();
-                      int ic = pCount.get(0);
-                      if (ic > 0) {
-                          VkExtensionProperties.Buffer buf = VkExtensionProperties.calloc(ic, stack);
-                          check(vkEnumerateInstanceExtensionProperties((ByteBuffer) null, pCount, buf), "instance extensions");
-                          for (int i = 0; i < ic; i++) {
-                              instExt.add(buf.get(i).extensionNameString());
+              private void createInstance() {
+                  try (MemoryStack stack = stackPush()) {
+                      PointerBuffer req = null;
+                      try {
+                          req = GLFWVulkan.glfwGetRequiredInstanceExtensions();
+                      } catch (Throwable t) {
+                          line("glfwGetRequiredInstanceExtensions threw: " + t);
+                      }
+                      PointerBuffer exts;
+                      if (req != null && req.remaining() > 0) {
+                          exts = req;
+                          StringBuilder sb = new StringBuilder("GLFW required instance extensions:");
+                          for (int i = 0; i < req.remaining(); i++) {
+                              sb.append(' ').append(MemoryUtil.memUTF8(req.get(i)));
                           }
+                          line(sb.toString());
+                      } else {
+                          exts = stack.pointers(stack.UTF8("VK_KHR_surface"), stack.UTF8("VK_KHR_android_surface"));
+                          line("GLFW gave no extension list, using VK_KHR_surface + VK_KHR_android_surface");
                       }
-                      line("Instance extensions (" + instExt.size() + "): " + String.join(", ", instExt));
-                      for (String e : new String[]{"VK_KHR_surface", "VK_KHR_android_surface", "VK_KHR_get_physical_device_properties2"}) {
-                          line("  " + e + ": " + (instExt.contains(e) ? "yes" : "NO"));
-                      }
-
-                      // Instance
                       VkApplicationInfo app = VkApplicationInfo.calloc(stack)
                               .sType$Default()
                               .pApplicationName(stack.UTF8("MobileVk"))
@@ -205,143 +337,437 @@ jobs:
                               .apiVersion(VK_API_VERSION_1_0);
                       VkInstanceCreateInfo ici = VkInstanceCreateInfo.calloc(stack)
                               .sType$Default()
-                              .pApplicationInfo(app);
+                              .pApplicationInfo(app)
+                              .ppEnabledExtensionNames(exts);
                       PointerBuffer pInstance = stack.mallocPointer(1);
                       check(vkCreateInstance(ici, null, pInstance), "vkCreateInstance");
-                      VkInstance instance = new VkInstance(pInstance.get(0), ici);
-                      line("vkCreateInstance: OK");
+                      instance = new VkInstance(pInstance.get(0), ici);
+                      line("vkCreateInstance OK");
+                  }
+              }
 
+              private void createSurface() {
+                  try (MemoryStack stack = stackPush()) {
+                      LongBuffer pSurface = stack.mallocLong(1);
+                      check(GLFWVulkan.glfwCreateWindowSurface(instance, window, null, pSurface), "glfwCreateWindowSurface");
+                      surface = pSurface.get(0);
+                      line("surface created");
+                  }
+              }
+
+              private void pickDevice() {
+                  try (MemoryStack stack = stackPush()) {
+                      IntBuffer cnt = stack.mallocInt(1);
+                      check(vkEnumeratePhysicalDevices(instance, cnt, null), "enumerate devices");
+                      if (cnt.get(0) == 0) {
+                          throw new IllegalStateException("no Vulkan devices");
+                      }
+                      PointerBuffer devs = stack.mallocPointer(cnt.get(0));
+                      check(vkEnumeratePhysicalDevices(instance, cnt, devs), "enumerate devices");
+                      for (int d = 0; d < devs.capacity() && physical == null; d++) {
+                          VkPhysicalDevice pd = new VkPhysicalDevice(devs.get(d), instance);
+                          IntBuffer qc = stack.mallocInt(1);
+                          vkGetPhysicalDeviceQueueFamilyProperties(pd, qc, null);
+                          VkQueueFamilyProperties.Buffer q = VkQueueFamilyProperties.calloc(qc.get(0), stack);
+                          vkGetPhysicalDeviceQueueFamilyProperties(pd, qc, q);
+                          IntBuffer present = stack.mallocInt(1);
+                          for (int i = 0; i < qc.get(0); i++) {
+                              vkGetPhysicalDeviceSurfaceSupportKHR(pd, i, surface, present);
+                              if ((q.get(i).queueFlags() & VK_QUEUE_GRAPHICS_BIT) != 0 && present.get(0) == VK_TRUE) {
+                                  physical = pd;
+                                  queueFamily = i;
+                                  break;
+                              }
+                          }
+                      }
+                      if (physical == null) {
+                          throw new IllegalStateException("no device can draw to this surface");
+                      }
+                      VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.calloc(stack);
+                      vkGetPhysicalDeviceProperties(physical, props);
+                      line("using device: " + props.deviceNameString() + ", queue family " + queueFamily);
+
+                      check(vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, cnt, null), "surface formats");
+                      VkSurfaceFormatKHR.Buffer fmts = VkSurfaceFormatKHR.calloc(cnt.get(0), stack);
+                      check(vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, cnt, fmts), "surface formats");
+                      format = fmts.get(0).format();
+                      colorSpace = fmts.get(0).colorSpace();
+                      for (int i = 0; i < fmts.capacity(); i++) {
+                          line("surface format " + i + ": " + fmts.get(i).format() + " colorspace " + fmts.get(i).colorSpace());
+                          if (fmts.get(i).format() == VK_FORMAT_B8G8R8A8_UNORM || fmts.get(i).format() == VK_FORMAT_R8G8B8A8_UNORM) {
+                              format = fmts.get(i).format();
+                              colorSpace = fmts.get(i).colorSpace();
+                              break;
+                          }
+                      }
+                      line("chosen format " + format);
+
+                      check(vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, cnt, null), "present modes");
+                      IntBuffer modes = stack.mallocInt(cnt.get(0));
+                      check(vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, cnt, modes), "present modes");
+                      StringBuilder sb = new StringBuilder("present modes:");
+                      for (int i = 0; i < modes.capacity(); i++) {
+                          sb.append(' ').append(modes.get(i));
+                      }
+                      line(sb.toString() + " (2=FIFO, 1=MAILBOX, 0=IMMEDIATE)");
+                  }
+              }
+
+              private void createDevice() {
+                  try (MemoryStack stack = stackPush()) {
+                      VkDeviceQueueCreateInfo.Buffer qci = VkDeviceQueueCreateInfo.calloc(1, stack);
+                      qci.get(0).sType$Default().queueFamilyIndex(queueFamily).pQueuePriorities(stack.floats(1.0f));
+                      VkDeviceCreateInfo dci = VkDeviceCreateInfo.calloc(stack)
+                              .sType$Default()
+                              .pQueueCreateInfos(qci)
+                              .ppEnabledExtensionNames(stack.pointers(stack.UTF8(VK_KHR_SWAPCHAIN_EXTENSION_NAME)));
+                      PointerBuffer pDev = stack.mallocPointer(1);
+                      check(vkCreateDevice(physical, dci, null, pDev), "vkCreateDevice");
+                      device = new VkDevice(pDev.get(0), physical, dci);
+                      PointerBuffer pQ = stack.mallocPointer(1);
+                      vkGetDeviceQueue(device, queueFamily, 0, pQ);
+                      queue = new VkQueue(pQ.get(0), device);
+                      line("vkCreateDevice OK");
+                  }
+              }
+
+              private long loadShader(MemoryStack stack, String resource) throws Exception {
+                  byte[] bytes;
+                  try (InputStream in = MobileVkPreLaunch.class.getResourceAsStream(resource)) {
+                      if (in == null) {
+                          throw new IllegalStateException("missing shader resource " + resource);
+                      }
+                      bytes = in.readAllBytes();
+                  }
+                  ByteBuffer code = stack.malloc(bytes.length);
+                  code.put(bytes).flip();
+                  VkShaderModuleCreateInfo smci = VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(code);
+                  LongBuffer p = stack.mallocLong(1);
+                  check(vkCreateShaderModule(device, smci, null, p), "vkCreateShaderModule");
+                  return p.get(0);
+              }
+
+              private void createStaticObjects() throws Exception {
+                  try (MemoryStack stack = stackPush()) {
+                      LongBuffer pLong = stack.mallocLong(1);
+
+                      VkCommandPoolCreateInfo cpci = VkCommandPoolCreateInfo.calloc(stack)
+                              .sType$Default()
+                              .flags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
+                              .queueFamilyIndex(queueFamily);
+                      check(vkCreateCommandPool(device, cpci, null, pLong), "command pool");
+                      cmdPool = pLong.get(0);
+                      VkCommandBufferAllocateInfo cbai = VkCommandBufferAllocateInfo.calloc(stack)
+                              .sType$Default()
+                              .commandPool(cmdPool)
+                              .level(VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+                              .commandBufferCount(1);
+                      PointerBuffer pCmd = stack.mallocPointer(1);
+                      check(vkAllocateCommandBuffers(device, cbai, pCmd), "command buffer");
+                      cmd = new VkCommandBuffer(pCmd.get(0), device);
+
+                      VkAttachmentDescription.Buffer att = VkAttachmentDescription.calloc(1, stack)
+                              .format(format)
+                              .samples(VK_SAMPLE_COUNT_1_BIT)
+                              .loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR)
+                              .storeOp(VK_ATTACHMENT_STORE_OP_STORE)
+                              .stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+                              .stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE)
+                              .initialLayout(VK_IMAGE_LAYOUT_UNDEFINED)
+                              .finalLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                      VkAttachmentReference.Buffer ref = VkAttachmentReference.calloc(1, stack)
+                              .attachment(0)
+                              .layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                      VkSubpassDescription.Buffer sub = VkSubpassDescription.calloc(1, stack)
+                              .pipelineBindPoint(VK_PIPELINE_BIND_POINT_GRAPHICS)
+                              .colorAttachmentCount(1)
+                              .pColorAttachments(ref);
+                      VkSubpassDependency.Buffer dep = VkSubpassDependency.calloc(1, stack)
+                              .srcSubpass(VK_SUBPASS_EXTERNAL)
+                              .dstSubpass(0)
+                              .srcStageMask(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+                              .dstStageMask(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+                              .srcAccessMask(0)
+                              .dstAccessMask(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+                      VkRenderPassCreateInfo rpci = VkRenderPassCreateInfo.calloc(stack)
+                              .sType$Default()
+                              .pAttachments(att)
+                              .pSubpasses(sub)
+                              .pDependencies(dep);
+                      check(vkCreateRenderPass(device, rpci, null, pLong), "render pass");
+                      renderPass = pLong.get(0);
+
+                      vert = loadShader(stack, "/shaders/tri.vert.spv");
+                      frag = loadShader(stack, "/shaders/tri.frag.spv");
+
+                      ByteBuffer main = stack.UTF8("main");
+                      VkPipelineShaderStageCreateInfo.Buffer stages = VkPipelineShaderStageCreateInfo.calloc(2, stack);
+                      stages.get(0).sType$Default().stage(VK_SHADER_STAGE_VERTEX_BIT).module(vert).pName(main);
+                      stages.get(1).sType$Default().stage(VK_SHADER_STAGE_FRAGMENT_BIT).module(frag).pName(main);
+
+                      VkPipelineVertexInputStateCreateInfo vi = VkPipelineVertexInputStateCreateInfo.calloc(stack).sType$Default();
+                      VkPipelineInputAssemblyStateCreateInfo ia = VkPipelineInputAssemblyStateCreateInfo.calloc(stack)
+                              .sType$Default()
+                              .topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+                      VkPipelineViewportStateCreateInfo vp = VkPipelineViewportStateCreateInfo.calloc(stack)
+                              .sType$Default()
+                              .viewportCount(1)
+                              .scissorCount(1);
+                      VkPipelineRasterizationStateCreateInfo rs = VkPipelineRasterizationStateCreateInfo.calloc(stack)
+                              .sType$Default()
+                              .polygonMode(VK_POLYGON_MODE_FILL)
+                              .cullMode(VK_CULL_MODE_NONE)
+                              .frontFace(VK_FRONT_FACE_CLOCKWISE)
+                              .lineWidth(1.0f);
+                      VkPipelineMultisampleStateCreateInfo ms = VkPipelineMultisampleStateCreateInfo.calloc(stack)
+                              .sType$Default()
+                              .rasterizationSamples(VK_SAMPLE_COUNT_1_BIT);
+                      VkPipelineColorBlendAttachmentState.Buffer cba = VkPipelineColorBlendAttachmentState.calloc(1, stack)
+                              .colorWriteMask(0xF);
+                      VkPipelineColorBlendStateCreateInfo cb = VkPipelineColorBlendStateCreateInfo.calloc(stack)
+                              .sType$Default()
+                              .pAttachments(cba);
+                      VkPipelineDynamicStateCreateInfo dyn = VkPipelineDynamicStateCreateInfo.calloc(stack)
+                              .sType$Default()
+                              .pDynamicStates(stack.ints(VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR));
+                      VkPipelineLayoutCreateInfo plci = VkPipelineLayoutCreateInfo.calloc(stack).sType$Default();
+                      check(vkCreatePipelineLayout(device, plci, null, pLong), "pipeline layout");
+                      pipelineLayout = pLong.get(0);
+
+                      VkGraphicsPipelineCreateInfo.Buffer gp = VkGraphicsPipelineCreateInfo.calloc(1, stack);
+                      gp.get(0).sType$Default()
+                              .pStages(stages)
+                              .pVertexInputState(vi)
+                              .pInputAssemblyState(ia)
+                              .pViewportState(vp)
+                              .pRasterizationState(rs)
+                              .pMultisampleState(ms)
+                              .pColorBlendState(cb)
+                              .pDynamicState(dyn)
+                              .layout(pipelineLayout)
+                              .renderPass(renderPass)
+                              .subpass(0);
+                      check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, gp, null, pLong), "graphics pipeline");
+                      pipeline = pLong.get(0);
+                      line("pipeline created");
+                  }
+              }
+
+              private void runPass(String name, int transform, float r, float g, float b, double seconds) {
+                  line("--- Pass " + name + " ---");
+                  long swapchain = 0L;
+                  long[] views = new long[0];
+                  long[] fbs = new long[0];
+                  long[] renderDone = new long[0];
+                  long imageAvail = 0L;
+                  long fence = 0L;
+                  try (MemoryStack stack = stackPush()) {
+                      VkSurfaceCapabilitiesKHR caps = VkSurfaceCapabilitiesKHR.calloc(stack);
+                      check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, caps), "surface caps");
+                      int w = caps.currentExtent().width();
+                      int h = caps.currentExtent().height();
+                      if (w == -1 || h == -1) {
+                          IntBuffer pw = stack.mallocInt(1);
+                          IntBuffer ph = stack.mallocInt(1);
+                          GLFW.glfwGetFramebufferSize(window, pw, ph);
+                          w = pw.get(0);
+                          h = ph.get(0);
+                      }
+                      int count = caps.minImageCount() + 1;
+                      if (caps.maxImageCount() > 0 && count > caps.maxImageCount()) {
+                          count = caps.maxImageCount();
+                      }
+                      int alpha = 0;
+                      for (int bit : new int[]{VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+                              VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR}) {
+                          if ((caps.supportedCompositeAlpha() & bit) != 0) {
+                              alpha = bit;
+                              break;
+                          }
+                      }
+                      line("swapchain extent " + w + "x" + h + ", images " + count + ", transform " + transformName(transform));
+
+                      VkSwapchainCreateInfoKHR sci = VkSwapchainCreateInfoKHR.calloc(stack)
+                              .sType$Default()
+                              .surface(surface)
+                              .minImageCount(count)
+                              .imageFormat(format)
+                              .imageColorSpace(colorSpace)
+                              .imageArrayLayers(1)
+                              .imageUsage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+                              .imageSharingMode(VK_SHARING_MODE_EXCLUSIVE)
+                              .preTransform(transform)
+                              .compositeAlpha(alpha)
+                              .presentMode(VK_PRESENT_MODE_FIFO_KHR)
+                              .clipped(true)
+                              .oldSwapchain(VK_NULL_HANDLE);
+                      sci.imageExtent().width(w).height(h);
+                      LongBuffer pLong = stack.mallocLong(1);
+                      check(vkCreateSwapchainKHR(device, sci, null, pLong), "vkCreateSwapchainKHR");
+                      swapchain = pLong.get(0);
+
+                      IntBuffer pn = stack.mallocInt(1);
+                      check(vkGetSwapchainImagesKHR(device, swapchain, pn, null), "swapchain images");
+                      LongBuffer images = stack.mallocLong(pn.get(0));
+                      check(vkGetSwapchainImagesKHR(device, swapchain, pn, images), "swapchain images");
+                      int n = images.capacity();
+                      views = new long[n];
+                      fbs = new long[n];
+                      renderDone = new long[n];
+
+                      VkSemaphoreCreateInfo semi = VkSemaphoreCreateInfo.calloc(stack).sType$Default();
+                      check(vkCreateSemaphore(device, semi, null, pLong), "semaphore");
+                      imageAvail = pLong.get(0);
+                      VkFenceCreateInfo fi = VkFenceCreateInfo.calloc(stack).sType$Default().flags(VK_FENCE_CREATE_SIGNALED_BIT);
+                      check(vkCreateFence(device, fi, null, pLong), "fence");
+                      fence = pLong.get(0);
+
+                      for (int i = 0; i < n; i++) {
+                          VkImageViewCreateInfo ivci = VkImageViewCreateInfo.calloc(stack)
+                                  .sType$Default()
+                                  .image(images.get(i))
+                                  .viewType(VK_IMAGE_VIEW_TYPE_2D)
+                                  .format(format);
+                          ivci.subresourceRange()
+                                  .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                                  .baseMipLevel(0).levelCount(1)
+                                  .baseArrayLayer(0).layerCount(1);
+                          check(vkCreateImageView(device, ivci, null, pLong), "image view");
+                          views[i] = pLong.get(0);
+
+                          VkFramebufferCreateInfo fci = VkFramebufferCreateInfo.calloc(stack)
+                                  .sType$Default()
+                                  .renderPass(renderPass)
+                                  .pAttachments(stack.longs(views[i]))
+                                  .width(w).height(h).layers(1);
+                          check(vkCreateFramebuffer(device, fci, null, pLong), "framebuffer");
+                          fbs[i] = pLong.get(0);
+
+                          check(vkCreateSemaphore(device, semi, null, pLong), "semaphore");
+                          renderDone[i] = pLong.get(0);
+                      }
+
+                      long start = System.nanoTime();
+                      long end = start + (long) (seconds * 1e9);
+                      int frames = 0;
+                      int lastCode = VK_SUCCESS;
+                      while (System.nanoTime() < end) {
+                          GLFW.glfwPollEvents();
+                          try (MemoryStack fs = stackPush()) {
+                              check(vkWaitForFences(device, fs.longs(fence), true, 1_000_000_000L), "wait fence");
+                              IntBuffer pIdx = fs.mallocInt(1);
+                              int ar = vkAcquireNextImageKHR(device, swapchain, 1_000_000_000L, imageAvail, VK_NULL_HANDLE, pIdx);
+                              if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
+                                  line("acquire returned " + ar + ", stopping pass");
+                                  break;
+                              }
+                              int idx = pIdx.get(0);
+                              check(vkResetFences(device, fs.longs(fence)), "reset fence");
+
+                              check(vkResetCommandBuffer(cmd, 0), "reset cmd");
+                              VkCommandBufferBeginInfo bi = VkCommandBufferBeginInfo.calloc(fs)
+                                      .sType$Default()
+                                      .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+                              check(vkBeginCommandBuffer(cmd, bi), "begin cmd");
+                              VkClearValue.Buffer clear = VkClearValue.calloc(1, fs);
+                              clear.get(0).color().float32(fs.floats(r, g, b, 1.0f));
+                              VkRenderPassBeginInfo rbi = VkRenderPassBeginInfo.calloc(fs)
+                                      .sType$Default()
+                                      .renderPass(renderPass)
+                                      .framebuffer(fbs[idx])
+                                      .pClearValues(clear);
+                              rbi.renderArea().offset().set(0, 0);
+                              rbi.renderArea().extent().set(w, h);
+                              vkCmdBeginRenderPass(cmd, rbi, VK_SUBPASS_CONTENTS_INLINE);
+                              vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                              VkViewport.Buffer vpb = VkViewport.calloc(1, fs)
+                                      .x(0).y(0).width(w).height(h).minDepth(0f).maxDepth(1f);
+                              vkCmdSetViewport(cmd, 0, vpb);
+                              VkRect2D.Buffer sc = VkRect2D.calloc(1, fs);
+                              sc.offset().set(0, 0);
+                              sc.extent().set(w, h);
+                              vkCmdSetScissor(cmd, 0, sc);
+                              vkCmdDraw(cmd, 3, 1, 0, 0);
+                              vkCmdEndRenderPass(cmd);
+                              check(vkEndCommandBuffer(cmd), "end cmd");
+
+                              VkSubmitInfo si = VkSubmitInfo.calloc(fs)
+                                      .sType$Default()
+                                      .waitSemaphoreCount(1)
+                                      .pWaitSemaphores(fs.longs(imageAvail))
+                                      .pWaitDstStageMask(fs.ints(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT))
+                                      .pCommandBuffers(fs.pointers(cmd.address()))
+                                      .pSignalSemaphores(fs.longs(renderDone[idx]));
+                              check(vkQueueSubmit(queue, si, fence), "queue submit");
+
+                              VkPresentInfoKHR pi = VkPresentInfoKHR.calloc(fs)
+                                      .sType$Default()
+                                      .pWaitSemaphores(fs.longs(renderDone[idx]))
+                                      .swapchainCount(1)
+                                      .pSwapchains(fs.longs(swapchain))
+                                      .pImageIndices(fs.ints(idx));
+                              int pr = vkQueuePresentKHR(queue, pi);
+                              if (pr != VK_SUCCESS && pr != lastCode) {
+                                  line("present returned " + pr);
+                                  lastCode = pr;
+                              }
+                              if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) {
+                                  break;
+                              }
+                              frames++;
+                          }
+                      }
+                      double secs = (System.nanoTime() - start) / 1e9;
+                      line(String.format("frames=%d time=%.2fs avg=%.1f fps", frames, secs, frames / Math.max(secs, 0.001)));
+                  } catch (Throwable t) {
+                      line("PASS FAILED: " + t);
+                  } finally {
                       try {
-                          check(vkEnumeratePhysicalDevices(instance, pCount, null), "devices (count)");
-                          int dc = pCount.get(0);
-                          line("Physical devices: " + dc);
-                          if (dc == 0) {
-                              return;
-                          }
-                          PointerBuffer pDevs = stack.mallocPointer(dc);
-                          check(vkEnumeratePhysicalDevices(instance, pCount, pDevs), "devices");
-                          for (int d = 0; d < dc; d++) {
-                              describeDevice(stack, new VkPhysicalDevice(pDevs.get(d), instance), d);
-                          }
-                      } finally {
+                          vkDeviceWaitIdle(device);
+                          if (fence != 0L) vkDestroyFence(device, fence, null);
+                          if (imageAvail != 0L) vkDestroySemaphore(device, imageAvail, null);
+                          for (long s : renderDone) if (s != 0L) vkDestroySemaphore(device, s, null);
+                          for (long f : fbs) if (f != 0L) vkDestroyFramebuffer(device, f, null);
+                          for (long v : views) if (v != 0L) vkDestroyImageView(device, v, null);
+                          if (swapchain != 0L) vkDestroySwapchainKHR(device, swapchain, null);
+                      } catch (Throwable t) {
+                          line("pass cleanup failed: " + t);
+                      }
+                  }
+              }
+
+              private void cleanup() {
+                  try {
+                      if (device != null) {
+                          vkDeviceWaitIdle(device);
+                          if (pipeline != 0L) vkDestroyPipeline(device, pipeline, null);
+                          if (pipelineLayout != 0L) vkDestroyPipelineLayout(device, pipelineLayout, null);
+                          if (vert != 0L) vkDestroyShaderModule(device, vert, null);
+                          if (frag != 0L) vkDestroyShaderModule(device, frag, null);
+                          if (renderPass != 0L) vkDestroyRenderPass(device, renderPass, null);
+                          if (cmdPool != 0L) vkDestroyCommandPool(device, cmdPool, null);
+                          vkDestroyDevice(device, null);
+                      }
+                      if (instance != null) {
+                          if (surface != 0L) vkDestroySurfaceKHR(instance, surface, null);
                           vkDestroyInstance(instance, null);
                       }
-                  }
-                  line("=== probe done ===");
-              }
-
-              private void describeDevice(MemoryStack stack, VkPhysicalDevice pd, int index) {
-                  IntBuffer pCount = stack.mallocInt(1);
-
-                  VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.calloc(stack);
-                  vkGetPhysicalDeviceProperties(pd, props);
-                  line("--- Device " + index + ": " + props.deviceNameString() + " ---");
-                  line("type=" + deviceType(props.deviceType())
-                          + " vendorID=0x" + Integer.toHexString(props.vendorID())
-                          + " deviceID=0x" + Integer.toHexString(props.deviceID()));
-                  line("apiVersion=" + version(props.apiVersion())
-                          + " driverVersion=0x" + Integer.toHexString(props.driverVersion())
-                          + " (" + version(props.driverVersion()) + ")");
-
-                  VkPhysicalDeviceLimits lim = props.limits();
-                  line("limits: maxImageDimension2D=" + lim.maxImageDimension2D()
-                          + " maxUniformBufferRange=" + lim.maxUniformBufferRange()
-                          + " maxStorageBufferRange=" + lim.maxStorageBufferRange()
-                          + " maxPushConstantsSize=" + lim.maxPushConstantsSize()
-                          + " maxMemoryAllocationCount=" + lim.maxMemoryAllocationCount()
-                          + " maxBoundDescriptorSets=" + lim.maxBoundDescriptorSets()
-                          + " maxVertexInputAttributes=" + lim.maxVertexInputAttributes()
-                          + " maxVertexInputBindings=" + lim.maxVertexInputBindings()
-                          + " maxColorAttachments=" + lim.maxColorAttachments()
-                          + " maxDrawIndirectCount=" + Integer.toUnsignedLong(lim.maxDrawIndirectCount())
-                          + " minUniformBufferOffsetAlignment=" + lim.minUniformBufferOffsetAlignment()
-                          + " nonCoherentAtomSize=" + lim.nonCoherentAtomSize()
-                          + " maxSamplerAnisotropy=" + lim.maxSamplerAnisotropy());
-
-                  VkPhysicalDeviceFeatures f = VkPhysicalDeviceFeatures.calloc(stack);
-                  vkGetPhysicalDeviceFeatures(pd, f);
-                  line("features: multiDrawIndirect=" + f.multiDrawIndirect()
-                          + " drawIndirectFirstInstance=" + f.drawIndirectFirstInstance()
-                          + " samplerAnisotropy=" + f.samplerAnisotropy()
-                          + " textureCompressionETC2=" + f.textureCompressionETC2()
-                          + " textureCompressionASTC_LDR=" + f.textureCompressionASTC_LDR()
-                          + " shaderInt16=" + f.shaderInt16()
-                          + " independentBlend=" + f.independentBlend()
-                          + " fillModeNonSolid=" + f.fillModeNonSolid()
-                          + " depthClamp=" + f.depthClamp());
-
-                  // Memory (lazily allocated memory = tile memory on tiled GPUs like Mali)
-                  VkPhysicalDeviceMemoryProperties mem = VkPhysicalDeviceMemoryProperties.calloc(stack);
-                  vkGetPhysicalDeviceMemoryProperties(pd, mem);
-                  for (int i = 0; i < mem.memoryHeapCount(); i++) {
-                      VkMemoryHeap h = mem.memoryHeaps(i);
-                      line("heap " + i + ": " + (h.size() / (1024 * 1024)) + " MB"
-                              + ((h.flags() & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 ? " [device-local]" : ""));
-                  }
-                  for (int i = 0; i < mem.memoryTypeCount(); i++) {
-                      VkMemoryType t = mem.memoryTypes(i);
-                      int fl = t.propertyFlags();
-                      line("memtype " + i + " heap=" + t.heapIndex() + ":"
-                              + ((fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 ? " DEVICE_LOCAL" : "")
-                              + ((fl & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 ? " HOST_VISIBLE" : "")
-                              + ((fl & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 ? " HOST_COHERENT" : "")
-                              + ((fl & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0 ? " HOST_CACHED" : "")
-                              + ((fl & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0 ? " LAZILY_ALLOCATED" : ""));
-                  }
-
-                  // Queue families
-                  vkGetPhysicalDeviceQueueFamilyProperties(pd, pCount, null);
-                  int qc = pCount.get(0);
-                  if (qc > 0) {
-                      VkQueueFamilyProperties.Buffer q = VkQueueFamilyProperties.calloc(qc, stack);
-                      vkGetPhysicalDeviceQueueFamilyProperties(pd, pCount, q);
-                      for (int i = 0; i < qc; i++) {
-                          int fl = q.get(i).queueFlags();
-                          line("queue family " + i + ": count=" + q.get(i).queueCount()
-                                  + ((fl & VK_QUEUE_GRAPHICS_BIT) != 0 ? " GRAPHICS" : "")
-                                  + ((fl & VK_QUEUE_COMPUTE_BIT) != 0 ? " COMPUTE" : "")
-                                  + ((fl & VK_QUEUE_TRANSFER_BIT) != 0 ? " TRANSFER" : ""));
+                      if (window != 0L) {
+                          GLFW.glfwDestroyWindow(window);
                       }
-                  }
-
-                  // Device extensions
-                  check(vkEnumerateDeviceExtensionProperties(pd, (ByteBuffer) null, pCount, null), "device extensions (count)");
-                  Set<String> devExt = new TreeSet<>();
-                  int ec = pCount.get(0);
-                  if (ec > 0) {
-                      VkExtensionProperties.Buffer buf = VkExtensionProperties.calloc(ec, stack);
-                      check(vkEnumerateDeviceExtensionProperties(pd, (ByteBuffer) null, pCount, buf), "device extensions");
-                      for (int i = 0; i < ec; i++) {
-                          devExt.add(buf.get(i).extensionNameString());
-                      }
-                  }
-                  line("Device extensions of interest:");
-                  String[] interesting = {
-                          "VK_KHR_swapchain", "VK_KHR_dynamic_rendering", "VK_KHR_push_descriptor",
-                          "VK_KHR_maintenance1", "VK_KHR_maintenance2", "VK_KHR_maintenance3",
-                          "VK_KHR_create_renderpass2", "VK_KHR_depth_stencil_resolve",
-                          "VK_KHR_imageless_framebuffer", "VK_KHR_draw_indirect_count",
-                          "VK_KHR_timeline_semaphore", "VK_KHR_16bit_storage",
-                          "VK_EXT_extended_dynamic_state", "VK_EXT_pipeline_creation_cache_control",
-                          "VK_ARM_rasterization_order_attachment_access"
-                  };
-                  for (String e : interesting) {
-                      line("  " + e + ": " + (devExt.contains(e) ? "yes" : "NO"));
-                  }
-                  line("All device extensions (" + devExt.size() + "): " + String.join(", ", devExt));
-              }
-
-              private static String deviceType(int t) {
-                  switch (t) {
-                      case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "INTEGRATED_GPU";
-                      case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return "DISCRETE_GPU";
-                      case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return "VIRTUAL_GPU";
-                      case VK_PHYSICAL_DEVICE_TYPE_CPU: return "CPU (software)";
-                      default: return "OTHER(" + t + ")";
+                      line("cleanup done");
+                  } catch (Throwable t) {
+                      line("cleanup failed: " + t);
                   }
               }
           }
           EOF
+
+      - name: Compile shaders
+        working-directory: mobilevk
+        run: |
+          glslangValidator -V shaders/tri.vert -o src/main/resources/shaders/tri.vert.spv
+          glslangValidator -V shaders/tri.frag -o src/main/resources/shaders/tri.frag.spv
 
       - name: Build
         working-directory: mobilevk
@@ -351,4 +777,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mobilevk-jar
-          path: mobilevk/build/libs/mobilevk-0.0.1.jar
+          path: mobilevk/build/libs/mobilevk-0.0.2.jar
