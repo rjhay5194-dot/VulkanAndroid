@@ -38,7 +38,7 @@ jobs:
               id 'fabric-loom' version '1.14-SNAPSHOT'
           }
 
-          version = '0.1.0'
+          version = '0.2.0'
           group = 'dev.mobilevk'
           base { archivesName = 'mobilevk' }
 
@@ -64,9 +64,9 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "mobilevk",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "name": "MobileVk",
-            "description": "Android add-on for VulkanMod: fixes the rotated screen and adds a red F3 status line.",
+            "description": "Android add-on for VulkanMod: rotation fix, saved shader cache, memory protection and a Mobile settings page.",
             "environment": "client",
             "entrypoints": {
               "client": ["dev.mobilevk.MobileVkMod"]
@@ -89,12 +89,445 @@ jobs:
             "compatibilityLevel": "JAVA_17",
             "client": [
               "DebugEntrySystemSpecsMixin",
+              "MinecraftMixin",
+              "PipelineMixin",
               "RendererMixin",
-              "SwapChainMixin"
+              "SwapChainMixin",
+              "VulkanOptionsMixin"
             ],
             "injectors": {
               "defaultRequire": 0
             }
+          }
+          EOF
+
+          cat > src/main/java/dev/mobilevk/MobileVkCache.java <<'EOF'
+          package dev.mobilevk;
+
+          import net.fabricmc.loader.api.FabricLoader;
+          import org.lwjgl.PointerBuffer;
+          import org.lwjgl.system.MemoryStack;
+          import org.lwjgl.system.MemoryUtil;
+          import org.lwjgl.vulkan.VK10;
+          import org.lwjgl.vulkan.VkAllocationCallbacks;
+          import org.lwjgl.vulkan.VkDevice;
+          import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
+          import org.lwjgl.vulkan.VkPipelineCacheCreateInfo;
+
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.nio.LongBuffer;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardCopyOption;
+
+          /**
+           * Keeps the GPU driver's compiled shader programs between game launches. VulkanMod starts with an
+           * empty pipeline cache every time and never saves it, so the driver recompiles everything on every
+           * launch, which causes stutter the first time each effect shows up.
+           */
+          public final class MobileVkCache {
+              private static final Object LOCK = new Object();
+              private static final long MAX_BYTES = 64L << 20;
+
+              private static VkDevice device;
+              private static long cache;
+              private static long lastSavedSize = -1;
+              private static Thread saver;
+              private static volatile String note = "pipeline cache: waiting";
+
+              private MobileVkCache() {
+              }
+
+              private static Path file() {
+                  return FabricLoader.getInstance().getGameDir().resolve("mobilevk").resolve("pipeline-cache.bin");
+              }
+
+              public static String status() {
+                  return note;
+              }
+
+              /** Called instead of vkCreatePipelineCache. */
+              public static int create(VkDevice dev, VkPipelineCacheCreateInfo info, VkAllocationCallbacks alloc, LongBuffer out) {
+                  MobileVkConfig.ensureLoaded();
+                  ByteBuffer initial = null;
+                  try {
+                      if (MobileVkConfig.pipelineCache) {
+                          initial = load(dev);
+                      } else {
+                          note = "pipeline cache: off";
+                      }
+                      if (initial != null) {
+                          info.pInitialData(initial);
+                      }
+                      int result = VK10.vkCreatePipelineCache(dev, info, alloc, out);
+                      if (result != VK10.VK_SUCCESS && initial != null) {
+                          info.pInitialData((ByteBuffer) null);
+                          result = VK10.vkCreatePipelineCache(dev, info, alloc, out);
+                          note = "pipeline cache: saved file rejected by driver";
+                      }
+                      if (result == VK10.VK_SUCCESS && MobileVkConfig.pipelineCache) {
+                          register(dev, out.get(0));
+                      }
+                      return result;
+                  } finally {
+                      if (initial != null) {
+                          MemoryUtil.memFree(initial);
+                      }
+                  }
+              }
+
+              private static ByteBuffer load(VkDevice dev) {
+                  try {
+                      Path f = file();
+                      if (!Files.isRegularFile(f)) {
+                          note = "pipeline cache: first run, nothing saved yet";
+                          return null;
+                      }
+                      byte[] b = Files.readAllBytes(f);
+                      if (b.length < 32 || b.length > MAX_BYTES) {
+                          note = "pipeline cache: saved file has a bad size, ignored";
+                          return null;
+                      }
+                      ByteBuffer h = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);
+                      int headerSize = h.getInt(0);
+                      int version = h.getInt(4);
+                      int vendor = h.getInt(8);
+                      int deviceId = h.getInt(12);
+                      if (version != 1 || headerSize < 32) {
+                          note = "pipeline cache: saved file header not recognised, ignored";
+                          return null;
+                      }
+                      try (MemoryStack stack = MemoryStack.stackPush()) {
+                          VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.calloc(stack);
+                          VK10.vkGetPhysicalDeviceProperties(dev.getPhysicalDevice(), props);
+                          boolean same = props.vendorID() == vendor && props.deviceID() == deviceId;
+                          ByteBuffer uuid = props.pipelineCacheUUID();
+                          for (int i = 0; same && i < 16; i++) {
+                              same = uuid.get(i) == b[16 + i];
+                          }
+                          if (!same) {
+                              note = "pipeline cache: saved for a different GPU or driver, ignored";
+                              return null;
+                          }
+                      }
+                      ByteBuffer direct = MemoryUtil.memAlloc(b.length);
+                      direct.put(b).flip();
+                      lastSavedSize = b.length;
+                      note = "pipeline cache: loaded " + (b.length / 1024) + " KB from last launch";
+                      return direct;
+                  } catch (Throwable t) {
+                      note = "pipeline cache: could not read saved file";
+                      MobileVkMod.LOG.warn("Pipeline cache load failed", t);
+                      return null;
+                  }
+              }
+
+              private static void register(VkDevice dev, long handle) {
+                  synchronized (LOCK) {
+                      device = dev;
+                      cache = handle;
+                      if (saver == null) {
+                          saver = new Thread(() -> {
+                              try {
+                                  Thread.sleep(60_000);
+                                  while (true) {
+                                      saveIfChanged();
+                                      Thread.sleep(120_000);
+                                  }
+                              } catch (InterruptedException ignored) {
+                              }
+                          }, "MobileVk-cache-saver");
+                          saver.setDaemon(true);
+                          saver.start();
+                      }
+                  }
+              }
+
+              private static void saveIfChanged() {
+                  synchronized (LOCK) {
+                      if (!MobileVkConfig.pipelineCache || cache == 0L || device == null) {
+                          return;
+                      }
+                      try (MemoryStack stack = MemoryStack.stackPush()) {
+                          PointerBuffer pSize = stack.mallocPointer(1);
+                          if (VK10.vkGetPipelineCacheData(device, cache, pSize, null) != VK10.VK_SUCCESS) {
+                              return;
+                          }
+                          long size = pSize.get(0);
+                          if (size < 64 || size > MAX_BYTES || size == lastSavedSize) {
+                              return;
+                          }
+                          ByteBuffer data = MemoryUtil.memAlloc((int) size);
+                          try {
+                              pSize.put(0, size);
+                              int r = VK10.vkGetPipelineCacheData(device, cache, pSize, data);
+                              if (r != VK10.VK_SUCCESS && r != VK10.VK_INCOMPLETE) {
+                                  return;
+                              }
+                              int n = (int) pSize.get(0);
+                              byte[] bytes = new byte[n];
+                              data.position(0);
+                              data.get(bytes, 0, n);
+                              Path f = file();
+                              Files.createDirectories(f.getParent());
+                              Path tmp = f.resolveSibling("pipeline-cache.tmp");
+                              Files.write(tmp, bytes);
+                              Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING);
+                              lastSavedSize = n;
+                              note = "pipeline cache: saved " + (n / 1024) + " KB";
+                          } finally {
+                              MemoryUtil.memFree(data);
+                          }
+                      } catch (Throwable t) {
+                          MobileVkMod.LOG.warn("Pipeline cache save failed", t);
+                      }
+                  }
+              }
+
+              /** Called right before VulkanMod destroys its pipeline cache. */
+              public static void saveAndStop() {
+                  try {
+                      saveIfChanged();
+                  } finally {
+                      synchronized (LOCK) {
+                          cache = 0L;
+                          device = null;
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/dev/mobilevk/MobileVkConfig.java <<'EOF'
+          package dev.mobilevk;
+
+          import net.fabricmc.loader.api.FabricLoader;
+
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.Properties;
+
+          /** MobileVk settings, saved to config/mobilevk.properties. */
+          public final class MobileVkConfig {
+              /** 0 = off, 1 = balanced, 2 = strict */
+              public static volatile int memoryMode = 1;
+              public static volatile boolean pipelineCache = true;
+              public static volatile boolean frameLog = false;
+
+              private static boolean loaded;
+
+              private MobileVkConfig() {
+              }
+
+              private static Path file() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("mobilevk.properties");
+              }
+
+              public static synchronized void ensureLoaded() {
+                  if (loaded) {
+                      return;
+                  }
+                  loaded = true;
+                  try {
+                      Path f = file();
+                      if (Files.isRegularFile(f)) {
+                          Properties p = new Properties();
+                          try (InputStream in = Files.newInputStream(f)) {
+                              p.load(in);
+                          }
+                          memoryMode = Math.max(0, Math.min(2, Integer.parseInt(p.getProperty("memoryMode", "1").trim())));
+                          pipelineCache = Boolean.parseBoolean(p.getProperty("pipelineCache", "true").trim());
+                          frameLog = Boolean.parseBoolean(p.getProperty("frameLog", "false").trim());
+                      }
+                  } catch (Throwable t) {
+                      MobileVkMod.LOG.warn("Could not read mobilevk.properties, using defaults", t);
+                  }
+              }
+
+              public static synchronized void save() {
+                  try {
+                      Properties p = new Properties();
+                      p.setProperty("memoryMode", Integer.toString(memoryMode));
+                      p.setProperty("pipelineCache", Boolean.toString(pipelineCache));
+                      p.setProperty("frameLog", Boolean.toString(frameLog));
+                      Path f = file();
+                      Files.createDirectories(f.getParent());
+                      try (OutputStream out = Files.newOutputStream(f)) {
+                          p.store(out, "MobileVk settings");
+                      }
+                  } catch (Throwable t) {
+                      MobileVkMod.LOG.warn("Could not save mobilevk.properties", t);
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/dev/mobilevk/MobileVkGovernor.java <<'EOF'
+          package dev.mobilevk;
+
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.Minecraft;
+
+          import java.io.BufferedReader;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardOpenOption;
+
+          /**
+           * Memory protection. Watches free system memory and Java heap once per second. When memory runs low it
+           * lowers the render distance (chunks are the biggest memory user) before Android kills the game, and
+           * raises it back slowly once memory has recovered.
+           */
+          public final class MobileVkGovernor {
+              private static final int MIN_DISTANCE = 4;
+
+              private static int tickCounter;
+              private static int userDistance = -1;
+              private static int lastSet = -1;
+              private static long lastReduce;
+              private static long lastRaise;
+              private static long lastGc;
+              private static long okSince;
+              private static volatile String status = "memory: starting";
+
+              private static long lastFrameNanos;
+              private static int loggedFrames;
+              private static volatile long lastAvailMb = -1;
+
+              private MobileVkGovernor() {
+              }
+
+              public static String status() {
+                  return status;
+              }
+
+              private static long readKb(String path, String key) {
+                  try (BufferedReader r = Files.newBufferedReader(Path.of(path))) {
+                      String line;
+                      while ((line = r.readLine()) != null) {
+                          if (line.startsWith(key)) {
+                              String digits = line.substring(key.length()).replaceAll("[^0-9]", "");
+                              return digits.isEmpty() ? -1 : Long.parseLong(digits);
+                          }
+                      }
+                  } catch (Throwable ignored) {
+                  }
+                  return -1;
+              }
+
+              public static void onTick(Minecraft mc) {
+                  if (++tickCounter % 20 != 0) {
+                      return;
+                  }
+                  try {
+                      MobileVkConfig.ensureLoaded();
+                      if (mc.level == null) {
+                          status = "memory: idle (not in a world)";
+                          return;
+                      }
+                      int mode = MobileVkConfig.memoryMode;
+                      long availKb = readKb("/proc/meminfo", "MemAvailable:");
+                      long rssKb = readKb("/proc/self/status", "VmRSS:");
+                      long availMb = availKb < 0 ? -1 : availKb / 1024;
+                      lastAvailMb = availMb;
+                      Runtime rt = Runtime.getRuntime();
+                      long max = rt.maxMemory();
+                      long used = rt.totalMemory() - rt.freeMemory();
+                      double heap = max > 0 ? (double) used / max : 0.0;
+
+                      var option = mc.options.renderDistance();
+                      int current = option.get();
+                      if (current != lastSet) {
+                          userDistance = current;
+                      }
+
+                      String freeText = availMb < 0 ? "?" : Long.toString(availMb);
+                      String gameText = rssKb < 0 ? "?" : Long.toString(rssKb / 1024);
+                      if (mode == 0) {
+                          status = "memory protection: off | free " + freeText + " MB | game " + gameText + " MB";
+                          return;
+                      }
+
+                      long warnMb = mode == 2 ? 700 : 450;
+                      long critMb = mode == 2 ? 500 : 300;
+                      double warnHeap = mode == 2 ? 0.82 : 0.88;
+                      double critHeap = mode == 2 ? 0.92 : 0.95;
+
+                      int level = 0;
+                      if ((availMb >= 0 && availMb < critMb) || heap > critHeap) {
+                          level = 2;
+                      } else if ((availMb >= 0 && availMb < warnMb) || heap > warnHeap) {
+                          level = 1;
+                      }
+
+                      long now = System.currentTimeMillis();
+                      if (level > 0) {
+                          okSince = 0;
+                          long cooldown = level == 2 ? 8_000 : 15_000;
+                          if (now - lastReduce > cooldown && current > MIN_DISTANCE) {
+                              int target = Math.max(MIN_DISTANCE, current - (level == 2 ? 2 : 1));
+                              lastSet = target;
+                              option.set(target);
+                              lastReduce = now;
+                              MobileVkMod.LOG.info("Low memory (free {} MB, heap {}%): render distance {} -> {}",
+                                      freeText, (int) (heap * 100), current, target);
+                              current = target;
+                          }
+                          if (now - lastGc > 30_000) {
+                              System.gc();
+                              lastGc = now;
+                          }
+                      } else {
+                          if (okSince == 0) {
+                              okSince = now;
+                          }
+                          boolean roomy = availMb < 0 || availMb > warnMb * 3 / 2;
+                          if (current < userDistance && roomy && heap < warnHeap - 0.08
+                                  && now - okSince > 60_000 && now - lastRaise > 30_000 && now - lastReduce > 90_000) {
+                              int target = Math.min(userDistance, current + 1);
+                              lastSet = target;
+                              option.set(target);
+                              lastRaise = now;
+                              MobileVkMod.LOG.info("Memory recovered: render distance {} -> {}", current, target);
+                              current = target;
+                          }
+                      }
+
+                      String name = level == 2 ? "CRITICAL" : (level == 1 ? "LOW" : "ok");
+                      status = "memory: " + name + " | free " + freeText + " MB | game " + gameText + " MB | heap "
+                              + (int) (heap * 100) + "% | distance " + current + "/" + userDistance;
+                  } catch (Throwable t) {
+                      status = "memory protection error: " + t;
+                  }
+              }
+
+              /** Called at the start of every frame. Logs frames slower than 33 ms when the frame log is on. */
+              public static void onFrame() {
+                  long now = System.nanoTime();
+                  long prev = lastFrameNanos;
+                  lastFrameNanos = now;
+                  if (prev == 0 || !MobileVkConfig.frameLog || loggedFrames >= 3000) {
+                      return;
+                  }
+                  double ms = (now - prev) / 1_000_000.0;
+                  if (ms < 33.4 || ms > 60_000) {
+                      return;
+                  }
+                  try {
+                      Runtime rt = Runtime.getRuntime();
+                      long heapMb = (rt.totalMemory() - rt.freeMemory()) >> 20;
+                      Path f = FabricLoader.getInstance().getGameDir().resolve("mobilevk").resolve("frametimes.log");
+                      Files.createDirectories(f.getParent());
+                      String line = String.format("%tT slow frame %.1f ms | heap %d MB | free %d MB%n",
+                              System.currentTimeMillis(), ms, heapMb, lastAvailMb);
+                      Files.writeString(f, line, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                      loggedFrames++;
+                  } catch (Throwable ignored) {
+                  }
+              }
           }
           EOF
 
@@ -110,7 +543,112 @@ jobs:
 
               @Override
               public void onInitializeClient() {
+                  MobileVkConfig.ensureLoaded();
                   LOG.info("MobileVk {} loaded (add-on for VulkanMod)", MobileVkState.VERSION);
+              }
+          }
+          EOF
+
+          cat > src/main/java/dev/mobilevk/MobileVkSettings.java <<'EOF'
+          package dev.mobilevk;
+
+          import net.minecraft.network.chat.Component;
+
+          import java.lang.reflect.Array;
+          import java.lang.reflect.Constructor;
+          import java.lang.reflect.Method;
+          import java.util.List;
+          import java.util.function.Consumer;
+          import java.util.function.Function;
+          import java.util.function.Supplier;
+
+          /**
+           * Builds the "Mobile" page for VulkanMod's settings screen. It uses reflection so a different
+           * VulkanMod version can never stop the game from loading: if anything does not match, the page is
+           * skipped and VulkanMod's own settings keep working.
+           */
+          public final class MobileVkSettings {
+              public static volatile String state = "not added";
+
+              private MobileVkSettings() {
+              }
+
+              private static Object create(Class<?> cls, int params, Object... args) throws Exception {
+                  for (Constructor<?> c : cls.getConstructors()) {
+                      if (c.getParameterCount() == params) {
+                          return c.newInstance(args);
+                      }
+                  }
+                  throw new NoSuchMethodException(cls.getName() + " with " + params + " parameters");
+              }
+
+              @SuppressWarnings({"unchecked", "rawtypes"})
+              public static void addPage(List<Object> pages) {
+                  try {
+                      MobileVkConfig.ensureLoaded();
+                      Class<?> optionCls = Class.forName("net.vulkanmod.config.option.Option");
+                      Class<?> switchCls = Class.forName("net.vulkanmod.config.option.SwitchOption");
+                      Class<?> cycleCls = Class.forName("net.vulkanmod.config.option.CyclingOption");
+                      Class<?> blockCls = Class.forName("net.vulkanmod.config.gui.OptionBlock");
+                      Class<?> pageCls = Class.forName("net.vulkanmod.config.option.OptionPage");
+                      Method setTooltip = optionCls.getMethod("setTooltip", Function.class);
+                      Method setTranslator = optionCls.getMethod("setTranslator", Function.class);
+
+                      String[] memoryNames = {"Off", "Balanced", "Strict"};
+                      Object memory = create(cycleCls, 4,
+                              Component.literal("Memory protection"),
+                              new Integer[]{0, 1, 2},
+                              (Consumer<Integer>) v -> {
+                                  MobileVkConfig.memoryMode = v;
+                                  MobileVkConfig.save();
+                              },
+                              (Supplier<Integer>) () -> MobileVkConfig.memoryMode);
+                      setTranslator.invoke(memory, (Function<Integer, Component>) v -> Component.literal(memoryNames[v]));
+                      setTooltip.invoke(memory, (Function<Integer, Component>) v -> Component.literal(
+                              "Lowers render distance when free memory runs low, so the game is not killed by Android. "
+                                      + "Raises it back slowly when memory recovers. Strict reacts earlier."));
+
+                      Object cacheOpt = create(switchCls, 3,
+                              Component.literal("Save shader cache"),
+                              (Consumer<Boolean>) v -> {
+                                  MobileVkConfig.pipelineCache = v;
+                                  MobileVkConfig.save();
+                              },
+                              (Supplier<Boolean>) () -> MobileVkConfig.pipelineCache);
+                      setTooltip.invoke(cacheOpt, (Function<Boolean, Component>) v -> Component.literal(
+                              "Keeps the GPU's compiled shaders between launches to reduce stutter after the first run. "
+                                      + "Takes effect on the next launch."));
+
+                      Object logOpt = create(switchCls, 3,
+                              Component.literal("Slow frame log"),
+                              (Consumer<Boolean>) v -> {
+                                  MobileVkConfig.frameLog = v;
+                                  MobileVkConfig.save();
+                              },
+                              (Supplier<Boolean>) () -> MobileVkConfig.frameLog);
+                      setTooltip.invoke(logOpt, (Function<Boolean, Component>) v -> Component.literal(
+                              "Writes every frame slower than 33 ms to mobilevk/frametimes.log in the game folder."));
+
+                      Object block1Options = Array.newInstance(optionCls, 2);
+                      Array.set(block1Options, 0, memory);
+                      Array.set(block1Options, 1, cacheOpt);
+                      Object block1 = create(blockCls, 2, "Stability", block1Options);
+
+                      Object block2Options = Array.newInstance(optionCls, 1);
+                      Array.set(block2Options, 0, logOpt);
+                      Object block2 = create(blockCls, 2, "Diagnostics", block2Options);
+
+                      Object blocks = Array.newInstance(blockCls, 2);
+                      Array.set(blocks, 0, block1);
+                      Array.set(blocks, 1, block2);
+                      Object page = create(pageCls, 2, "Mobile", blocks);
+
+                      pages.add(page);
+                      state = "Mobile page added";
+                  } catch (Throwable t) {
+                      state = "Mobile page skipped: " + t;
+                      MobileVkMod.LOG.warn("Could not add the Mobile settings page", t);
+                  }
               }
           }
           EOF
@@ -120,9 +658,11 @@ jobs:
 
           import net.minecraft.resources.Identifier;
 
-          /** Shared status that the mixins fill in and the F3 line prints. */
+          import java.util.List;
+
+          /** Shared status that the mixins fill in and the F3 screen prints. */
           public final class MobileVkState {
-              public static final String VERSION = "0.1.0";
+              public static final String VERSION = "0.2.0";
 
               public static volatile String swapchainStatus = "swapchain not created yet";
               public static volatile boolean acquireHook = false;
@@ -151,9 +691,13 @@ jobs:
               }
 
               /** Red text: section sign + c. */
-              public static String f3Line() {
-                  return "§cMobileVk " + VERSION + " | " + swapchainStatus
-                          + " | frame hooks: " + ((acquireHook || presentHook) ? "active" : "waiting");
+              public static List<String> f3Lines() {
+                  String red = "§c";
+                  return List.of(
+                          red + "MobileVk " + VERSION + " | " + swapchainStatus
+                                  + " | frame hooks: " + ((acquireHook || presentHook) ? "active" : "waiting"),
+                          red + MobileVkGovernor.status(),
+                          red + MobileVkCache.status() + " | " + MobileVkSettings.state);
               }
           }
           EOF
@@ -171,53 +715,76 @@ jobs:
           import org.spongepowered.asm.mixin.injection.Inject;
           import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-          import java.util.List;
-
           /**
-           * Adds the red MobileVk line to the F3 screen. Runs before VulkanMod's own handler on the same
+           * Adds the red MobileVk lines to the F3 screen. Runs before VulkanMod's own handler on the same
            * method (lower priority number = earlier), because VulkanMod cancels the method at HEAD.
            */
           @Mixin(value = DebugEntrySystemSpecs.class, priority = 900)
           public class DebugEntrySystemSpecsMixin {
               @Inject(method = "display", at = @At("HEAD"))
-              private void mobilevk$addLine(DebugScreenDisplayer displayer, Level level, LevelChunk chunk,
-                                            LevelChunk chunk2, CallbackInfo ci) {
-                  displayer.addToGroup(MobileVkState.group(), List.of(MobileVkState.f3Line()));
+              private void mobilevk$addLines(DebugScreenDisplayer displayer, Level level, LevelChunk chunk,
+                                             LevelChunk chunk2, CallbackInfo ci) {
+                  displayer.addToGroup(MobileVkState.group(), MobileVkState.f3Lines());
               }
           }
           EOF
 
-          cat > src/main/java/dev/mobilevk/mixin/SwapChainMixin.java <<'EOF'
+          cat > src/main/java/dev/mobilevk/mixin/MinecraftMixin.java <<'EOF'
           package dev.mobilevk.mixin;
 
-          import dev.mobilevk.MobileVkMod;
-          import dev.mobilevk.MobileVkState;
+          import dev.mobilevk.MobileVkGovernor;
+          import net.minecraft.client.Minecraft;
           import org.spongepowered.asm.mixin.Mixin;
           import org.spongepowered.asm.mixin.injection.At;
-          import org.spongepowered.asm.mixin.injection.ModifyArg;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-          /**
-           * Android fix, part 1. VulkanMod asks for the surface's own rotation (ROTATE_90 on a phone held
-           * sideways) but never rotates its image, so the screen shows sideways. Asking for IDENTITY makes
-           * Android rotate the image for us.
-           */
-          @Mixin(targets = "net.vulkanmod.vulkan.framebuffer.SwapChain")
-          public class SwapChainMixin {
-              @ModifyArg(
-                      method = "createSwapChain",
+          @Mixin(Minecraft.class)
+          public class MinecraftMixin {
+              @Inject(method = "tick", at = @At("TAIL"))
+              private void mobilevk$tick(CallbackInfo ci) {
+                  MobileVkGovernor.onTick((Minecraft) (Object) this);
+              }
+
+              @Inject(method = "runTick", at = @At("HEAD"))
+              private void mobilevk$frame(boolean advanceGameTime, CallbackInfo ci) {
+                  MobileVkGovernor.onFrame();
+              }
+          }
+          EOF
+
+          cat > src/main/java/dev/mobilevk/mixin/PipelineMixin.java <<'EOF'
+          package dev.mobilevk.mixin;
+
+          import dev.mobilevk.MobileVkCache;
+          import org.lwjgl.vulkan.VkAllocationCallbacks;
+          import org.lwjgl.vulkan.VkDevice;
+          import org.lwjgl.vulkan.VkPipelineCacheCreateInfo;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.Redirect;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          import java.nio.LongBuffer;
+
+          /** Loads the saved shader cache at startup and saves it again (see MobileVkCache). */
+          @Mixin(targets = "net.vulkanmod.vulkan.shader.Pipeline")
+          public class PipelineMixin {
+              @Redirect(
+                      method = "createPipelineCache",
                       at = @At(value = "INVOKE",
-                              target = "Lorg/lwjgl/vulkan/VkSwapchainCreateInfoKHR;preTransform(I)Lorg/lwjgl/vulkan/VkSwapchainCreateInfoKHR;",
+                              target = "Lorg/lwjgl/vulkan/VK10;vkCreatePipelineCache(Lorg/lwjgl/vulkan/VkDevice;Lorg/lwjgl/vulkan/VkPipelineCacheCreateInfo;Lorg/lwjgl/vulkan/VkAllocationCallbacks;Ljava/nio/LongBuffer;)I",
                               remap = false),
-                      index = 0, remap = false, require = 0)
-              private int mobilevk$preTransform(int original) {
-                  String was = MobileVkState.transformName(original);
-                  if (original != 1) {
-                      MobileVkState.swapchainStatus = "rotation fix: " + was + " -> IDENTITY";
-                  } else {
-                      MobileVkState.swapchainStatus = "rotation fix not needed (IDENTITY)";
-                  }
-                  MobileVkMod.LOG.info("Swapchain preTransform {} -> IDENTITY", was);
-                  return 1;
+                      remap = false, require = 0)
+              private static int mobilevk$createCache(VkDevice device, VkPipelineCacheCreateInfo info,
+                                                      VkAllocationCallbacks alloc, LongBuffer out) {
+                  return MobileVkCache.create(device, info, alloc, out);
+              }
+
+              @Inject(method = "destroyPipelineCache", at = @At("HEAD"), remap = false, require = 0)
+              private static void mobilevk$saveCache(CallbackInfo ci) {
+                  MobileVkCache.saveAndStop();
               }
           }
           EOF
@@ -272,6 +839,62 @@ jobs:
           }
           EOF
 
+          cat > src/main/java/dev/mobilevk/mixin/SwapChainMixin.java <<'EOF'
+          package dev.mobilevk.mixin;
+
+          import dev.mobilevk.MobileVkMod;
+          import dev.mobilevk.MobileVkState;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.ModifyArg;
+
+          /**
+           * Android fix, part 1. VulkanMod asks for the surface's own rotation (ROTATE_90 on a phone held
+           * sideways) but never rotates its image, so the screen shows sideways. Asking for IDENTITY makes
+           * Android rotate the image for us.
+           */
+          @Mixin(targets = "net.vulkanmod.vulkan.framebuffer.SwapChain")
+          public class SwapChainMixin {
+              @ModifyArg(
+                      method = "createSwapChain",
+                      at = @At(value = "INVOKE",
+                              target = "Lorg/lwjgl/vulkan/VkSwapchainCreateInfoKHR;preTransform(I)Lorg/lwjgl/vulkan/VkSwapchainCreateInfoKHR;",
+                              remap = false),
+                      index = 0, remap = false, require = 0)
+              private int mobilevk$preTransform(int original) {
+                  String was = MobileVkState.transformName(original);
+                  if (original != 1) {
+                      MobileVkState.swapchainStatus = "rotation fix: " + was + " -> IDENTITY";
+                  } else {
+                      MobileVkState.swapchainStatus = "rotation fix not needed (IDENTITY)";
+                  }
+                  MobileVkMod.LOG.info("Swapchain preTransform {} -> IDENTITY", was);
+                  return 1;
+              }
+          }
+          EOF
+
+          cat > src/main/java/dev/mobilevk/mixin/VulkanOptionsMixin.java <<'EOF'
+          package dev.mobilevk.mixin;
+
+          import dev.mobilevk.MobileVkSettings;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          import java.util.List;
+
+          /** Adds the Mobile page to VulkanMod's settings screen. */
+          @Mixin(targets = "net.vulkanmod.config.option.Options")
+          public class VulkanOptionsMixin {
+              @Inject(method = "getOptionPages", at = @At("RETURN"), remap = false, require = 0)
+              private static void mobilevk$addPage(CallbackInfoReturnable<List<Object>> cir) {
+                  MobileVkSettings.addPage(cir.getReturnValue());
+              }
+          }
+          EOF
+
       - name: Build
         working-directory: mobilevk
         run: gradle build --no-daemon
@@ -280,4 +903,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mobilevk-jar
-          path: mobilevk/build/libs/mobilevk-0.1.0.jar
+          path: mobilevk/build/libs/mobilevk-0.2.0.jar
