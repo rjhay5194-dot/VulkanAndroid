@@ -41,7 +41,7 @@ jobs:
               id 'fabric-loom' version '1.14-SNAPSHOT'
           }
 
-          version = '0.0.2'
+          version = '0.0.3'
           group = 'dev.mobilevk'
           base { archivesName = 'mobilevk' }
 
@@ -67,9 +67,9 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "mobilevk",
-            "version": "0.0.2",
+            "version": "0.0.3",
             "name": "MobileVk",
-            "description": "Android-focused Vulkan renderer. Stage 2: triangle and surface rotation test.",
+            "description": "Android-focused Vulkan renderer. Stage 3: pre-rotation test.",
             "environment": "client",
             "entrypoints": {
               "preLaunch": ["dev.mobilevk.MobileVkPreLaunch"]
@@ -85,10 +85,11 @@ jobs:
           cat > shaders/tri.vert <<'EOF'
           #version 450
           layout(location = 0) out vec3 vColor;
+          layout(push_constant) uniform PC { mat2 rot; } pc;
           void main() {
               vec2 pos[3] = vec2[](vec2(0.0, -0.6), vec2(0.6, 0.6), vec2(-0.6, 0.6));
               vec3 col[3] = vec3[](vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0));
-              gl_Position = vec4(pos[gl_VertexIndex], 0.0, 1.0);
+              gl_Position = vec4(pc.rot * pos[gl_VertexIndex], 0.0, 1.0);
               vColor = col[gl_VertexIndex];
           }
           EOF
@@ -143,6 +144,7 @@ jobs:
           import org.lwjgl.vulkan.VkPipelineVertexInputStateCreateInfo;
           import org.lwjgl.vulkan.VkPipelineViewportStateCreateInfo;
           import org.lwjgl.vulkan.VkPresentInfoKHR;
+          import org.lwjgl.vulkan.VkPushConstantRange;
           import org.lwjgl.vulkan.VkQueue;
           import org.lwjgl.vulkan.VkQueueFamilyProperties;
           import org.lwjgl.vulkan.VkRect2D;
@@ -176,8 +178,9 @@ jobs:
           /**
            * MobileVk stage 2. Runs before Minecraft starts. Opens its own small Vulkan window, draws a
            * triangle for a few seconds in two swapchain modes, and writes mobilevk-triangle.txt.
-           * Pass A uses preTransform IDENTITY (dark blue background), pass B uses the surface's
-           * currentTransform (dark green background). Red is the TOP corner of the triangle.
+           * Pass A: preTransform IDENTITY (dark blue). Passes C and D: pre-rotated to the surface's
+           * currentTransform with a swapped extent, rotating the triangle +90 / -90 degrees in the vertex
+           * shader (dark green / dark purple). Red is the TOP corner of the triangle.
            * Create an empty file named mobilevk-skip.txt in the game folder to disable the test.
            */
           public class MobileVkPreLaunch implements PreLaunchEntrypoint {
@@ -295,14 +298,16 @@ jobs:
                               + " minImages=" + caps.minImageCount() + " maxImages=" + caps.maxImageCount());
 
                       if ((supported & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0) {
-                          runPass("A: preTransform=IDENTITY (dark blue)", VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, 0.05f, 0.10f, 0.35f, 4.0);
+                          runPass("A: preTransform=IDENTITY (dark blue)", VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, false, 0f, 0.05f, 0.10f, 0.35f, 3.0);
                       } else {
                           line("Pass A skipped: IDENTITY not supported");
                       }
-                      if (current != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
-                          runPass("B: preTransform=currentTransform " + transformName(current) + " (dark green)", current, 0.05f, 0.35f, 0.10f, 4.0);
+                      if (current == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR || current == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) {
+                          float q = (float) (Math.PI / 2.0);
+                          runPass("C: pre-rotated " + transformName(current) + ", swapped extent, +90 deg (dark green)", current, true, q, 0.05f, 0.35f, 0.10f, 4.0);
+                          runPass("D: pre-rotated " + transformName(current) + ", swapped extent, -90 deg (dark purple)", current, true, -q, 0.30f, 0.05f, 0.35f, 4.0);
                       } else {
-                          line("Pass B skipped: currentTransform is already IDENTITY");
+                          line("Passes C and D skipped: currentTransform is " + transformName(current));
                       }
                   }
                   line("=== test done ===");
@@ -530,7 +535,11 @@ jobs:
                       VkPipelineDynamicStateCreateInfo dyn = VkPipelineDynamicStateCreateInfo.calloc(stack)
                               .sType$Default()
                               .pDynamicStates(stack.ints(VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR));
-                      VkPipelineLayoutCreateInfo plci = VkPipelineLayoutCreateInfo.calloc(stack).sType$Default();
+                      VkPushConstantRange.Buffer pcr = VkPushConstantRange.calloc(1, stack)
+                      .stageFlags(VK_SHADER_STAGE_VERTEX_BIT).offset(0).size(16);
+                      VkPipelineLayoutCreateInfo plci = VkPipelineLayoutCreateInfo.calloc(stack)
+                          .sType$Default()
+                          .pPushConstantRanges(pcr);
                       check(vkCreatePipelineLayout(device, plci, null, pLong), "pipeline layout");
                       pipelineLayout = pLong.get(0);
 
@@ -553,7 +562,7 @@ jobs:
                   }
               }
 
-              private void runPass(String name, int transform, float r, float g, float b, double seconds) {
+              private void runPass(String name, int transform, boolean swapExtent, float angle, float r, float g, float b, double seconds) {
                   line("--- Pass " + name + " ---");
                   long swapchain = 0L;
                   long[] views = new long[0];
@@ -572,6 +581,11 @@ jobs:
                           GLFW.glfwGetFramebufferSize(window, pw, ph);
                           w = pw.get(0);
                           h = ph.get(0);
+                      }
+                      if (swapExtent) {
+                          int tmp = w;
+                          w = h;
+                          h = tmp;
                       }
                       int count = caps.minImageCount() + 1;
                       if (caps.maxImageCount() > 0 && count > caps.maxImageCount()) {
@@ -687,7 +701,10 @@ jobs:
                               sc.offset().set(0, 0);
                               sc.extent().set(w, h);
                               vkCmdSetScissor(cmd, 0, sc);
-                              vkCmdDraw(cmd, 3, 1, 0, 0);
+                              float c = (float) Math.cos(angle);
+                                    float sn = (float) Math.sin(angle);
+                                    vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, fs.floats(c, sn, -sn, c));
+                                    vkCmdDraw(cmd, 3, 1, 0, 0);
                               vkCmdEndRenderPass(cmd);
                               check(vkEndCommandBuffer(cmd), "end cmd");
 
@@ -777,4 +794,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mobilevk-jar
-          path: mobilevk/build/libs/mobilevk-0.0.2.jar
+          path: mobilevk/build/libs/mobilevk-0.0.3.jar
