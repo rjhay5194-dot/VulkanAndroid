@@ -1,0 +1,354 @@
+name: Build MobileVk
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.1
+
+      - name: Generate the mod project
+        run: |
+          mkdir -p mobilevk/src/main/java/dev/mobilevk mobilevk/src/main/resources
+          cd mobilevk
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'mobilevk'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version '1.14-SNAPSHOT'
+          }
+
+          version = '0.0.1'
+          group = 'dev.mobilevk'
+          base { archivesName = 'mobilevk' }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:1.21.11"
+              mappings loom.officialMojangMappings()
+              modImplementation "net.fabricmc:fabric-loader:0.18.4"
+
+              // Vulkan bindings are not shipped with Minecraft, so we bundle them (same as VulkanMod).
+              include(implementation("org.lwjgl:lwjgl-vulkan:3.3.3"))
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 21
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "mobilevk",
+            "version": "0.0.1",
+            "name": "MobileVk",
+            "description": "Android-focused Vulkan renderer. Stage 1: device probe.",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["dev.mobilevk.MobileVkMod"]
+            },
+            "depends": {
+              "fabricloader": ">=0.16.0",
+              "minecraft": "1.21.11",
+              "java": ">=21"
+            }
+          }
+          EOF
+
+          cat > src/main/java/dev/mobilevk/MobileVkMod.java <<'EOF'
+          package dev.mobilevk;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.loader.api.FabricLoader;
+          import org.lwjgl.PointerBuffer;
+          import org.lwjgl.system.Configuration;
+          import org.lwjgl.system.MemoryStack;
+          import org.lwjgl.vulkan.VkApplicationInfo;
+          import org.lwjgl.vulkan.VkExtensionProperties;
+          import org.lwjgl.vulkan.VkInstance;
+          import org.lwjgl.vulkan.VkInstanceCreateInfo;
+          import org.lwjgl.vulkan.VkMemoryHeap;
+          import org.lwjgl.vulkan.VkMemoryType;
+          import org.lwjgl.vulkan.VkPhysicalDevice;
+          import org.lwjgl.vulkan.VkPhysicalDeviceFeatures;
+          import org.lwjgl.vulkan.VkPhysicalDeviceLimits;
+          import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
+          import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
+          import org.lwjgl.vulkan.VkQueueFamilyProperties;
+          import org.slf4j.Logger;
+          import org.slf4j.LoggerFactory;
+
+          import java.io.PrintWriter;
+          import java.io.StringWriter;
+          import java.nio.ByteBuffer;
+          import java.nio.IntBuffer;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.Set;
+          import java.util.TreeSet;
+
+          import static org.lwjgl.vulkan.VK10.*;
+
+          /**
+           * MobileVk stage 1: a read-only probe. It creates a Vulkan instance (no window, no surface),
+           * asks the GPU what it supports, and writes a report to mobilevk-probe.txt in the game folder.
+           */
+          public class MobileVkMod implements ClientModInitializer {
+              private static final Logger LOG = LoggerFactory.getLogger("MobileVk");
+              private final StringBuilder out = new StringBuilder();
+
+              @Override
+              public void onInitializeClient() {
+                  try {
+                      probe();
+                  } catch (Throwable t) {
+                      line("PROBE FAILED: " + t);
+                      StringWriter sw = new StringWriter();
+                      t.printStackTrace(new PrintWriter(sw));
+                      line(sw.toString());
+                  }
+                  try {
+                      Path file = FabricLoader.getInstance().getGameDir().resolve("mobilevk-probe.txt");
+                      Files.writeString(file, out.toString());
+                      LOG.info("Report written to {}", file);
+                  } catch (Throwable t) {
+                      LOG.error("Could not write report", t);
+                  }
+              }
+
+              private void line(String s) {
+                  out.append(s).append('\n');
+                  LOG.info(s);
+              }
+
+              private static void check(int result, String what) {
+                  if (result != VK_SUCCESS) {
+                      throw new IllegalStateException(what + " failed with VkResult " + result);
+                  }
+              }
+
+              private static String version(int v) {
+                  return (v >>> 22) + "." + ((v >>> 12) & 0x3FF) + "." + (v & 0xFFF);
+              }
+
+              private void configureLibrary() {
+                  String preset = Configuration.VULKAN_LIBRARY_NAME.get();
+                  line("Vulkan library preset by launcher: " + preset);
+                  if (preset == null) {
+                      String[] candidates = {"/system/lib64/libvulkan.so", "/system/lib/libvulkan.so"};
+                      for (String c : candidates) {
+                          if (Files.exists(Path.of(c))) {
+                              Configuration.VULKAN_LIBRARY_NAME.set(c);
+                              line("Using Android system Vulkan loader: " + c);
+                              break;
+                          }
+                      }
+                  }
+              }
+
+              private void probe() {
+                  line("=== MobileVk probe ===");
+                  line("os=" + System.getProperty("os.name") + " arch=" + System.getProperty("os.arch")
+                          + " java=" + System.getProperty("java.version"));
+                  configureLibrary();
+
+                  try (MemoryStack stack = MemoryStack.stackPush()) {
+                      IntBuffer pCount = stack.mallocInt(1);
+
+                      // Instance extensions
+                      check(vkEnumerateInstanceExtensionProperties((ByteBuffer) null, pCount, null), "instance extensions (count)");
+                      Set<String> instExt = new TreeSet<>();
+                      int ic = pCount.get(0);
+                      if (ic > 0) {
+                          VkExtensionProperties.Buffer buf = VkExtensionProperties.calloc(ic, stack);
+                          check(vkEnumerateInstanceExtensionProperties((ByteBuffer) null, pCount, buf), "instance extensions");
+                          for (int i = 0; i < ic; i++) {
+                              instExt.add(buf.get(i).extensionNameString());
+                          }
+                      }
+                      line("Instance extensions (" + instExt.size() + "): " + String.join(", ", instExt));
+                      for (String e : new String[]{"VK_KHR_surface", "VK_KHR_android_surface", "VK_KHR_get_physical_device_properties2"}) {
+                          line("  " + e + ": " + (instExt.contains(e) ? "yes" : "NO"));
+                      }
+
+                      // Instance
+                      VkApplicationInfo app = VkApplicationInfo.calloc(stack)
+                              .sType$Default()
+                              .pApplicationName(stack.UTF8("MobileVk"))
+                              .applicationVersion(1)
+                              .pEngineName(stack.UTF8("MobileVk"))
+                              .engineVersion(1)
+                              .apiVersion(VK_API_VERSION_1_0);
+                      VkInstanceCreateInfo ici = VkInstanceCreateInfo.calloc(stack)
+                              .sType$Default()
+                              .pApplicationInfo(app);
+                      PointerBuffer pInstance = stack.mallocPointer(1);
+                      check(vkCreateInstance(ici, null, pInstance), "vkCreateInstance");
+                      VkInstance instance = new VkInstance(pInstance.get(0), ici);
+                      line("vkCreateInstance: OK");
+
+                      try {
+                          check(vkEnumeratePhysicalDevices(instance, pCount, null), "devices (count)");
+                          int dc = pCount.get(0);
+                          line("Physical devices: " + dc);
+                          if (dc == 0) {
+                              return;
+                          }
+                          PointerBuffer pDevs = stack.mallocPointer(dc);
+                          check(vkEnumeratePhysicalDevices(instance, pCount, pDevs), "devices");
+                          for (int d = 0; d < dc; d++) {
+                              describeDevice(stack, new VkPhysicalDevice(pDevs.get(d), instance), d);
+                          }
+                      } finally {
+                          vkDestroyInstance(instance, null);
+                      }
+                  }
+                  line("=== probe done ===");
+              }
+
+              private void describeDevice(MemoryStack stack, VkPhysicalDevice pd, int index) {
+                  IntBuffer pCount = stack.mallocInt(1);
+
+                  VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.calloc(stack);
+                  vkGetPhysicalDeviceProperties(pd, props);
+                  line("--- Device " + index + ": " + props.deviceNameString() + " ---");
+                  line("type=" + deviceType(props.deviceType())
+                          + " vendorID=0x" + Integer.toHexString(props.vendorID())
+                          + " deviceID=0x" + Integer.toHexString(props.deviceID()));
+                  line("apiVersion=" + version(props.apiVersion())
+                          + " driverVersion=0x" + Integer.toHexString(props.driverVersion())
+                          + " (" + version(props.driverVersion()) + ")");
+
+                  VkPhysicalDeviceLimits lim = props.limits();
+                  line("limits: maxImageDimension2D=" + lim.maxImageDimension2D()
+                          + " maxUniformBufferRange=" + lim.maxUniformBufferRange()
+                          + " maxStorageBufferRange=" + lim.maxStorageBufferRange()
+                          + " maxPushConstantsSize=" + lim.maxPushConstantsSize()
+                          + " maxMemoryAllocationCount=" + lim.maxMemoryAllocationCount()
+                          + " maxBoundDescriptorSets=" + lim.maxBoundDescriptorSets()
+                          + " maxVertexInputAttributes=" + lim.maxVertexInputAttributes()
+                          + " maxVertexInputBindings=" + lim.maxVertexInputBindings()
+                          + " maxColorAttachments=" + lim.maxColorAttachments()
+                          + " maxDrawIndirectCount=" + Integer.toUnsignedLong(lim.maxDrawIndirectCount())
+                          + " minUniformBufferOffsetAlignment=" + lim.minUniformBufferOffsetAlignment()
+                          + " nonCoherentAtomSize=" + lim.nonCoherentAtomSize()
+                          + " maxSamplerAnisotropy=" + lim.maxSamplerAnisotropy());
+
+                  VkPhysicalDeviceFeatures f = VkPhysicalDeviceFeatures.calloc(stack);
+                  vkGetPhysicalDeviceFeatures(pd, f);
+                  line("features: multiDrawIndirect=" + f.multiDrawIndirect()
+                          + " drawIndirectFirstInstance=" + f.drawIndirectFirstInstance()
+                          + " samplerAnisotropy=" + f.samplerAnisotropy()
+                          + " textureCompressionETC2=" + f.textureCompressionETC2()
+                          + " textureCompressionASTC_LDR=" + f.textureCompressionASTC_LDR()
+                          + " shaderInt16=" + f.shaderInt16()
+                          + " independentBlend=" + f.independentBlend()
+                          + " fillModeNonSolid=" + f.fillModeNonSolid()
+                          + " depthClamp=" + f.depthClamp());
+
+                  // Memory (lazily allocated memory = tile memory on tiled GPUs like Mali)
+                  VkPhysicalDeviceMemoryProperties mem = VkPhysicalDeviceMemoryProperties.calloc(stack);
+                  vkGetPhysicalDeviceMemoryProperties(pd, mem);
+                  for (int i = 0; i < mem.memoryHeapCount(); i++) {
+                      VkMemoryHeap h = mem.memoryHeaps(i);
+                      line("heap " + i + ": " + (h.size() / (1024 * 1024)) + " MB"
+                              + ((h.flags() & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 ? " [device-local]" : ""));
+                  }
+                  for (int i = 0; i < mem.memoryTypeCount(); i++) {
+                      VkMemoryType t = mem.memoryTypes(i);
+                      int fl = t.propertyFlags();
+                      line("memtype " + i + " heap=" + t.heapIndex() + ":"
+                              + ((fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 ? " DEVICE_LOCAL" : "")
+                              + ((fl & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 ? " HOST_VISIBLE" : "")
+                              + ((fl & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 ? " HOST_COHERENT" : "")
+                              + ((fl & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0 ? " HOST_CACHED" : "")
+                              + ((fl & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0 ? " LAZILY_ALLOCATED" : ""));
+                  }
+
+                  // Queue families
+                  vkGetPhysicalDeviceQueueFamilyProperties(pd, pCount, null);
+                  int qc = pCount.get(0);
+                  if (qc > 0) {
+                      VkQueueFamilyProperties.Buffer q = VkQueueFamilyProperties.calloc(qc, stack);
+                      vkGetPhysicalDeviceQueueFamilyProperties(pd, pCount, q);
+                      for (int i = 0; i < qc; i++) {
+                          int fl = q.get(i).queueFlags();
+                          line("queue family " + i + ": count=" + q.get(i).queueCount()
+                                  + ((fl & VK_QUEUE_GRAPHICS_BIT) != 0 ? " GRAPHICS" : "")
+                                  + ((fl & VK_QUEUE_COMPUTE_BIT) != 0 ? " COMPUTE" : "")
+                                  + ((fl & VK_QUEUE_TRANSFER_BIT) != 0 ? " TRANSFER" : ""));
+                      }
+                  }
+
+                  // Device extensions
+                  check(vkEnumerateDeviceExtensionProperties(pd, (ByteBuffer) null, pCount, null), "device extensions (count)");
+                  Set<String> devExt = new TreeSet<>();
+                  int ec = pCount.get(0);
+                  if (ec > 0) {
+                      VkExtensionProperties.Buffer buf = VkExtensionProperties.calloc(ec, stack);
+                      check(vkEnumerateDeviceExtensionProperties(pd, (ByteBuffer) null, pCount, buf), "device extensions");
+                      for (int i = 0; i < ec; i++) {
+                          devExt.add(buf.get(i).extensionNameString());
+                      }
+                  }
+                  line("Device extensions of interest:");
+                  String[] interesting = {
+                          "VK_KHR_swapchain", "VK_KHR_dynamic_rendering", "VK_KHR_push_descriptor",
+                          "VK_KHR_maintenance1", "VK_KHR_maintenance2", "VK_KHR_maintenance3",
+                          "VK_KHR_create_renderpass2", "VK_KHR_depth_stencil_resolve",
+                          "VK_KHR_imageless_framebuffer", "VK_KHR_draw_indirect_count",
+                          "VK_KHR_timeline_semaphore", "VK_KHR_16bit_storage",
+                          "VK_EXT_extended_dynamic_state", "VK_EXT_pipeline_creation_cache_control",
+                          "VK_ARM_rasterization_order_attachment_access"
+                  };
+                  for (String e : interesting) {
+                      line("  " + e + ": " + (devExt.contains(e) ? "yes" : "NO"));
+                  }
+                  line("All device extensions (" + devExt.size() + "): " + String.join(", ", devExt));
+              }
+
+              private static String deviceType(int t) {
+                  switch (t) {
+                      case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "INTEGRATED_GPU";
+                      case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return "DISCRETE_GPU";
+                      case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return "VIRTUAL_GPU";
+                      case VK_PHYSICAL_DEVICE_TYPE_CPU: return "CPU (software)";
+                      default: return "OTHER(" + t + ")";
+                  }
+              }
+          }
+          EOF
+
+      - name: Build
+        working-directory: mobilevk
+        run: gradle build --no-daemon
+
+      - name: Upload the mod jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobilevk-jar
+          path: mobilevk/build/libs/mobilevk-0.0.1.jar
